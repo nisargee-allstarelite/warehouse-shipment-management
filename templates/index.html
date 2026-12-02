@@ -271,6 +271,7 @@
   </div>
 </div>
 
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 <script>
 // Must exactly match server.py's ARCHIVE_BUCKET string - used to tell
 // whether a bucket's "move" button should say "to Archive" or "back", and
@@ -327,7 +328,9 @@ function renderBuckets() {
     card.className = "bucket-card";
 
     const detailId = bucketDetailId(bucket.key);
-    const isShippable = !bucket.key.includes("BUNDLES") && !bucket.key.includes("NEEDS REVIEW");
+    // Bundles (every multi-item order) is shippable too - pull the items
+    // first, then tick only the orders that are fully in stock.
+    const isShippable = !bucket.key.includes("NEEDS REVIEW");
     const isArchiveBucket = bucket.key === ARCHIVE_BUCKET_KEY;
     const isOpen = openBuckets.has(detailId);
     const selectedCount = selectedOrders[bucket.key]?.size || 0;
@@ -375,6 +378,9 @@ function renderBuckets() {
       <div class="action-row" onclick="event.stopPropagation()">
         <button class="secondary" onclick="printPackingSlipSelected('${bucket.key}')">
           Print packing slip (selected <span id="print-selected-count-${detailId}">${selectedCount}</span>)
+        </button>
+        <button class="secondary" onclick="downloadPackingSlipExcelSelected('${bucket.key}')">
+          Download Excel (selected <span id="excel-selected-count-${detailId}">${selectedCount}</span>)
         </button>
         <button class="ship-btn" id="ship-selected-btn-${detailId}" onclick="shipSelected('${bucket.key}', '${detailId}')">
           Ship selected (<span id="selected-count-${detailId}">${selectedCount}</span>)
@@ -440,6 +446,8 @@ function toggleOrderSelection(bucketKey, orderId, checked, detailId) {
   if (shipCountSpan) shipCountSpan.textContent = count;
   const printCountSpan = document.getElementById("print-selected-count-" + detailId);
   if (printCountSpan) printCountSpan.textContent = count;
+  const excelCountSpan = document.getElementById("excel-selected-count-" + detailId);
+  if (excelCountSpan) excelCountSpan.textContent = count;
 }
 
 function toggleSelectAll(bucketKey, checked) {
@@ -566,6 +574,7 @@ function buildPackingSlipLines(bucket, orderIds) {
           order_id: item.order_id,
           name: detail.name || detail.sku || "",
           color: detail.color || "",
+          category: detail.category || "",
           sku: detail.sku || "",
           size: detail.size || "",
           qty: detail.qty || 1,
@@ -576,6 +585,7 @@ function buildPackingSlipLines(bucket, orderIds) {
         order_id: item.order_id,
         name: item.name || item.sku || "",
         color: item.color || "",
+        category: item.category || "",
         sku: item.sku || "",
         size: item.size || "",
         qty: 1,
@@ -664,6 +674,58 @@ function printPackingSlipSelected(bucketKey) {
   printPackingSlip(bucketKey, ids);
   selectedOrders[bucketKey].clear();
   renderBuckets();
+}
+
+// --- Packing slip as Excel (client-side, same data as the printed slip) ---
+// Sorted by SKU A-Z so the warehouse can pull in SKU order. Lines with no
+// SKU (descriptive-name notes) go at the bottom, sorted by name.
+function downloadPackingSlipExcel(bucketKey, orderIds) {
+  if (typeof XLSX === "undefined") {
+    alert("The Excel library didn't load - check your internet connection and refresh the page.");
+    return;
+  }
+  const bucket = currentData.buckets.find(b => b.key === bucketKey);
+  if (!bucket) return;
+
+  const lines = buildPackingSlipLines(bucket, orderIds);
+  if (lines.length === 0) {
+    alert("No orders to include in this packing slip.");
+    return;
+  }
+
+  const cmp = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+  lines.sort((a, b) => {
+    const as = (a.sku || "").trim(), bs = (b.sku || "").trim();
+    if (!as !== !bs) return as ? -1 : 1;          // blank SKUs last
+    return cmp(as, bs) || cmp(a.name || "", b.name || "") || cmp(String(a.order_id), String(b.order_id));
+  });
+
+  const header = ["SKU", "Style / Name", "Color", "Size", "Qty", "Category", "Order #"];
+  // For SKU-only notes the slip falls back to showing the SKU as the name;
+  // in the sheet that's just a duplicate column, so leave it blank instead.
+  const rows = lines.map(l => [l.sku, l.name === l.sku ? "" : l.name, l.color, l.size, l.qty, l.category, String(l.order_id)]);
+  const ws = XLSX.utils.aoa_to_sheet([header, ...rows]);
+  ws["!cols"] = [{ wch: 30 }, { wch: 45 }, { wch: 16 }, { wch: 8 }, { wch: 6 }, { wch: 20 }, { wch: 22 }];
+  ws["!autofilter"] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: rows.length, c: header.length - 1 } }) };
+
+  const wb = XLSX.utils.book_new();
+  const sheetName = bucketKey.replace(/\u2013/g, "-").replace(/[^\w\s+-]/g, "").replace(/\s+/g, " ").trim().slice(0, 31) || "Packing Slip";
+  XLSX.utils.book_append_sheet(wb, ws, sheetName);
+
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+  const fileBase = bucketKey.replace(/[^\w+-]+/g, "_").replace(/^_+|_+$/g, "") || "bucket";
+  XLSX.writeFile(wb, `packing_slip_${fileBase}_${stamp}.xlsx`);
+}
+
+function downloadPackingSlipExcelSelected(bucketKey) {
+  const ids = Array.from(selectedOrders[bucketKey] || []);
+  if (ids.length === 0) {
+    alert("No orders selected - check the boxes next to the orders you want to include first.");
+    return;
+  }
+  // Selection is kept (unlike Print) so you can still Print / Ship the
+  // same orders right after downloading.
+  downloadPackingSlipExcel(bucketKey, ids);
 }
 
 async function doShip(bucketKey, detailId, orderIds, btnId) {

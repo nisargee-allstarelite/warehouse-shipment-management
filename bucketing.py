@@ -32,11 +32,10 @@ so those were mapped to the real current bucket name instead.
 
 Every order produces exactly ONE row in exactly ONE bucket, no matter how
 many line items its note contains:
-  - All lines the SAME category -> one row in that category's bucket,
-    with a compact "N items" summary that expands to full detail on click
-  - Lines spanning 2+ DIFFERENT categories -> one row in Bundles, same
-    click-to-expand behavior
-  - A single clean line -> one simple row, as before
+  - More than one unit (2+ lines, or a qty > 1), even if every item is
+    the same product -> one row in Bundles, with a compact "N items"
+    summary that expands to full detail on click
+  - A single unit -> one simple row in its product bucket
 This matters beyond display - the "Ship all in this bucket" button
 collects every order_id shown and ships each one once. A duplicated
 order_id across two rows would mean two real label purchases for one
@@ -534,6 +533,107 @@ def match_known_category_name(name):
     return None
 
 
+
+# ─── Broad bucket groups (what the dashboard actually shows) ──────────
+#
+# The 86 fine-grained categories above are still computed for every line
+# (Sales Insights / analytics read them directly via parse_note_lines), but
+# the fulfillment dashboard groups them into a handful of broad buckets so
+# the warehouse pulls e.g. ALL shoes in one pass instead of one bucket per
+# shoe line. Watson items get their own parallel set of groups
+# ("Watson - Shoes", "Watson - Jackets", ...) so Watson stock can be pulled
+# separately. The fine category is still kept on every item ("category")
+# for the packing slip / Excel export.
+#
+# Group names deliberately avoid "&" and quotes - bucket keys are dropped
+# straight into onclick="..." attributes in the frontend.
+
+GROUP_SHOES = "Shoes"
+GROUP_JERSEYS = "Jerseys"
+GROUP_JACKETS = "Jackets + Outerwear"
+GROUP_TSHIRTS = "T-Shirts"
+GROUP_SHIRTS = "Shirts + Polos"
+GROUP_HOODIES = "Hoodies + Sweats"
+GROUP_SHORTS = "Shorts"
+GROUP_PANTS = "Pants + Denim"
+GROUP_ACCESSORIES = "Accessories"
+WATSON_PREFIX = "Watson – "
+
+_SHOE_CATEGORIES = set(SHOE_LINE_ALIASES.values()) | {"Sneakers"}
+
+CATEGORY_GROUPS = {
+    # Jerseys
+    "Basketball Jersey": GROUP_JERSEYS, "Baseball Jersey": GROUP_JERSEYS,
+    "Football Jersey": GROUP_JERSEYS, "Hockey Jersey": GROUP_JERSEYS,
+    "Soccer Jersey": GROUP_JERSEYS, "Movie Jersey": GROUP_JERSEYS,
+    "Jersey Dress": GROUP_JERSEYS, "Jerseys": GROUP_JERSEYS,
+    # Jackets / outerwear
+    "Satin Jacket": GROUP_JACKETS, "Varsity Jacket": GROUP_JACKETS,
+    "Moto Jacket": GROUP_JACKETS, "Racing Jackets": GROUP_JACKETS,
+    "Mink Jacket": GROUP_JACKETS, "Dickies Jacket": GROUP_JACKETS,
+    "Leather Jacket": GROUP_JACKETS, "Sherpa Jacket": GROUP_JACKETS,
+    "Puffer Jacket/Vest": GROUP_JACKETS, "Denim Jacket": GROUP_JACKETS,
+    "Work Jacket": GROUP_JACKETS, "Jackets": GROUP_JACKETS,
+    "Outerwear": GROUP_JACKETS, "Vest": GROUP_JACKETS,
+    # T-shirts
+    "Tshirts": GROUP_TSHIRTS, "Rock Tshirt": GROUP_TSHIRTS,
+    "Long Sleeve Tee": GROUP_TSHIRTS, "Crop Top": GROUP_TSHIRTS,
+    # Shirts
+    "Shirt": GROUP_SHIRTS, "Flannel Shirt": GROUP_SHIRTS,
+    "Work Shirt": GROUP_SHIRTS, "Polo": GROUP_SHIRTS,
+    # Hoodies / sweats
+    "Hoodie": GROUP_HOODIES, "Sweatshirt": GROUP_HOODIES,
+    "Sweater": GROUP_HOODIES, "Sweatpants": GROUP_HOODIES,
+    "Sweatsuit": GROUP_HOODIES,
+    # Shorts
+    "Shorts": GROUP_SHORTS, "Basketball Shorts": GROUP_SHORTS,
+    # Pants / denim
+    "Pants": GROUP_PANTS, "Satin Pants": GROUP_PANTS,
+    "Denim": GROUP_PANTS, "Skirt": GROUP_PANTS,
+    # Accessories
+    "Backpack": GROUP_ACCESSORIES, "Beanie": GROUP_ACCESSORIES,
+    "Belts": GROUP_ACCESSORIES, "Denim Chain": GROUP_ACCESSORIES,
+    "Duffle Bag": GROUP_ACCESSORIES, "Flag": GROUP_ACCESSORIES,
+    "Hats": GROUP_ACCESSORIES, "Lanyard": GROUP_ACCESSORIES,
+    "Pin": GROUP_ACCESSORIES, "Rug": GROUP_ACCESSORIES,
+    "Snapback": GROUP_ACCESSORIES, "Socks": GROUP_ACCESSORIES,
+    "Underwear": GROUP_ACCESSORIES, "Boxers": GROUP_ACCESSORIES,
+}
+for _c in _SHOE_CATEGORIES:
+    CATEGORY_GROUPS[_c] = GROUP_SHOES
+
+# Live-auction shoe notes that are nothing but sizes, e.g. "SHOE: 12",
+# "SHOE: 7, SHOE: 8, SHOE: 10.5", "SHOE: 11 (4 PAIRS)", "SHOE: RANDOM". These used to fall
+# into Others; they're unambiguously shoes. Mixed notes like
+# "TOP: XL | SHOE: 11 | BOTTOM: 40" deliberately do NOT match.
+SHOE_ONLY_NOTE = re.compile(r'^\s*SHOES?\b', re.IGNORECASE)
+NON_SHOE_WORDS = re.compile(
+    r'\b(TOPS?|BOTTOMS?|SHIRTS?|TEES?|PANTS?|SHORTS?|HOODIES?|JERSEYS?|JACKETS?|SWEATS?)\b',
+    re.IGNORECASE,
+)
+
+
+def is_watson_entry(entry):
+    text = " ".join(str(entry.get(k) or "") for k in ("raw", "name", "sku")).upper()
+    return "WATSON" in text or "WTSN" in text
+
+
+def group_bucket_key(entry):
+    """Map one parsed note entry to the broad dashboard bucket."""
+    category = entry["bucket_key"]
+    if category == NEEDS_REVIEW:
+        return NEEDS_REVIEW
+    group = CATEGORY_GROUPS.get(category)
+    raw = entry.get("raw") or ""
+    if group is None and SHOE_ONLY_NOTE.match(raw) and not NON_SHOE_WORDS.search(raw):
+        group = GROUP_SHOES
+    if group is None:
+        group = OTHERS
+    if is_watson_entry(entry):
+        return WATSON_PREFIX + group
+    return group
+
+
 SIZE_PATTERN = re.compile(r'[-\u2013\u2014]\s*Size\s+(\S+)$', re.IGNORECASE)
 STANDARD_SIZE_TOKEN = re.compile(r'^(XXS|XS|S|M|L|XL|XXL|XXXL|2XL|3XL|4XL|\d{1,3}(\.\d+)?)$', re.IGNORECASE)
 QTY_PREFIX_PATTERN = re.compile(r'^\(?\s*QTY?:?\s*\d+\s*\)?\s*', re.IGNORECASE)
@@ -784,11 +884,10 @@ def bucket_orders(orders):
     Every order produces exactly ONE row in its bucket, no matter how many
     lines its note contained:
       - Lines spanning 2+ DIFFERENT CATEGORIES -> one row in Bundles
-      - All lines in the SAME category (regardless of how many lines, or
-        differences in size/color/SKU within that category) -> one row in
-        that category, with a compact "N items" summary that expands to
-        full detail on click
-      - A single clean line -> one simple row, as before
+      - MORE THAN ONE UNIT, even if every item is the same product or
+        category -> one row in Bundles (so a label is never bought for an
+        order that might only be partly in stock)
+      - A single unit -> one simple row in its product bucket
       - All lines unparseable -> one row in Needs Review
 
     This is enforced for real: the "Ship all in this bucket" button in the
@@ -808,8 +907,14 @@ def bucket_orders(orders):
         if not entries:
             continue
 
-        real_entries = [e for e in entries if e["bucket_key"] != NEEDS_REVIEW]
-        distinct_categories = set(e["bucket_key"] for e in real_entries)
+        # Fine category is kept on each entry for the slip/Excel; the
+        # bucket the order lands in is decided by the broad group.
+        for e in entries:
+            e["category"] = e["bucket_key"]
+            e["group_key"] = group_bucket_key(e)
+
+        real_entries = [e for e in entries if e["group_key"] != NEEDS_REVIEW]
+        distinct_categories = set(e["group_key"] for e in real_entries)
 
         if not real_entries:
             target_bucket = NEEDS_REVIEW
@@ -818,12 +923,19 @@ def bucket_orders(orders):
             target_bucket = BUNDLES
             display_entries = entries
         else:
-            target_bucket = real_entries[0]["bucket_key"]
+            target_bucket = real_entries[0]["group_key"]
             # A line like "PRODUCT - 10 JERSEYS" with no size of its own is
             # just a header identifying the product - drop it once real
             # sized breakdown lines exist, so totals aren't inflated.
             sized = [e for e in real_entries if e["size"]]
             display_entries = sized if sized else real_entries
+            # ANY order with more than one unit goes to Bundles, even when
+            # every item is the same category/product. One item might be in
+            # stock and the other not - a label must never be bought for an
+            # order that can only be partly fulfilled. Only true single-unit
+            # orders stay in their product bucket.
+            if sum(e["qty"] for e in display_entries) > 1:
+                target_bucket = BUNDLES
 
         total_units = sum(e["qty"] for e in display_entries)
 
@@ -836,6 +948,7 @@ def bucket_orders(orders):
                 "sku": e["sku"],
                 "color": e["color"],
                 "size": e["size"],
+                "category": e["category"],
                 "full_note": raw_note,
                 "create_time": o.get("create_time", ""),
                 "total_amount": o.get("payment", {}).get("total_amount", ""),
@@ -849,6 +962,7 @@ def bucket_orders(orders):
                     {
                         "line": e["raw"], "name": e["name"], "sku": e["sku"],
                         "color": e["color"], "size": e["size"], "qty": e["qty"],
+                        "category": e["category"],
                     }
                     for e in display_entries
                 ],
