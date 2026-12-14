@@ -8,7 +8,8 @@ data the page loads (".../insights/workbench/live/detail/auction/list"). Nothing
   python analytics/live_tracker.py snap ROOM_ID          # save numbers for one stream (add more ROOM_IDs for more streams)
   python analytics/live_tracker.py snap ROOM_ID --show   # same, but you can watch the browser
   python analytics/live_tracker.py report ROOM_ID        # show every saved snapshot + change since the previous one
-  python analytics/live_tracker.py push ROOM_ID [ROOM_ID...] [--dry]
+  python analytics/live_tracker.py push [ROOM_ID...] [--dry]      # no ROOM_IDs = all ids in analytics/data/rooms.txt
+  python analytics/live_tracker.py test-alert                     # send a test phone alert (NTFY_TOPIC in .env)
                                                # save now and send running totals to REPS_URL (run every 5 min)
                                                #   {"as_of": unix, "rooms": [{"room_id", "account", "creator_id", "rounds", "sold",
                                                #     "unsold", "gmv", "stock", "listings": [{listing_id, listing, position,
@@ -76,6 +77,8 @@ def login():
 
 
 def snap(rooms, show):
+    """Returns {"ok": [rooms read], "failed": [(room, reason)], "login_expired": bool}."""
+    status = {"ok": [], "failed": [], "login_expired": False}
     con = db()
     taken_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     with sync_playwright() as p:
@@ -110,12 +113,15 @@ def snap(rooms, show):
             except PwTimeout:
                 if any(w in page.url for w in ("login", "account", "business.tiktokshop.com")):
                     print("! Login has expired. Run: python analytics/live_tracker.py login")
+                    status["login_expired"] = True
                     break
                 print(f"! Room {room}: the auction data did not load within 90s (page: {page.url[:80]})")
+                status["failed"].append((room, "data did not load"))
                 continue
             data = resp.json()
             if data.get("code") != 0:
                 print(f"! Room {room}: TikTok answered code {data.get('code')} {data.get('message')}")
+                status["failed"].append((room, f"TikTok code {data.get('code')}"))
                 continue
             body = json.loads(resp.request.post_data or "{}")
             creator = str(body.get("request", {}).get("room_filter", {}).get("creator_id", ""))
@@ -130,11 +136,19 @@ def snap(rooms, show):
             con.executemany("""INSERT INTO snapshots (taken_at, room_id, creator_id, segment_id, segment_name,
                                stock, sold, unsold, gmv, is_pinned, position) VALUES (?,?,?,?,?,?,?,?,?,?,?)""", rows)
             con.commit()
+            status["ok"].append(room)
             print(f"\nRoom {room}  (account {creator})  saved {len(rows)} listings at {taken_at} UTC")
             print(f"  {'Listing':<34}{'Stock':>7}{'Sold':>7}{'Unsold':>8}{'GMV':>12}")
             for r in rows:
                 print(f"  {str(r[4])[:33]:<34}{r[5]:>7}{r[6]:>7}{r[7]:>8}{r[8]:>12,.2f}")
+        if status["ok"] and not status["login_expired"]:
+            # keep the saved login fresh: TikTok renews cookies while we use them
+            try:
+                ctx.storage_state(path=str(STATE))
+            except Exception:
+                pass
         ctx.close()
+    return status
 
 
 def previous(con, room, segment_id, before, min_age_min=40):
@@ -192,16 +206,90 @@ def hourly(rooms, dry):
             print(f"  ! sending failed: {e}")
 
 
-def push(rooms, dry):
-    import os, time, urllib.request
+ROOMS_FILE = DATA / "rooms.txt"      # one room_id per line (# = comment); used when push gets no room ids
+ALERT_STATE = DATA / "alert_state.json"
+
+
+def load_env():
     try:
         from dotenv import load_dotenv
         load_dotenv(HERE.parent / ".env")
     except Exception:
         pass
+
+
+def rooms_from_file():
+    if not ROOMS_FILE.exists():
+        return []
+    out = []
+    for line in ROOMS_FILE.read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            out.append(line.split()[0])
+    return out
+
+
+def alert(kind, message):
+    """Phone alert via ntfy.sh (set NTFY_TOPIC in .env). Same kind of alert at most once every 3 hours;
+    kind=None sends a 'back to normal' only if a problem was alerted before."""
+    import os, time, urllib.request
+    topic = os.getenv("NTFY_TOPIC", "").strip()
+    try:
+        st = json.loads(ALERT_STATE.read_text())
+    except Exception:
+        st = {}
+    now = time.time()
+    if kind is None:
+        if not st.get("open"):
+            return
+        st = {"open": False}
+        title, msg = "LIVE tracker OK again", message
+    else:
+        if st.get("open") and st.get("kind") == kind and now - st.get("at", 0) < 3 * 3600:
+            return
+        st = {"open": True, "kind": kind, "at": now}
+        title, msg = "LIVE tracker problem", message
+    ALERT_STATE.write_text(json.dumps(st))
+    print(f"[alert] {title}: {msg}")
+    if not topic:
+        return
+    try:
+        req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=msg.encode(), method="POST",
+                                     headers={"Title": title, "Priority": "high" if kind else "default"})
+        urllib.request.urlopen(req, timeout=15, context=ssl_ctx())
+    except Exception as e:
+        print(f"  ! alert not sent: {e}")
+
+
+def ssl_ctx():
+    import ssl
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def push(rooms, dry):
+    import os, time, urllib.request
+    load_env()
     url, key = os.getenv("REPS_URL", ""), os.getenv("REPS_KEY", "")
     names = dict(x.split(":", 1) for x in os.getenv("TT_ACCOUNTS", "7609724231627146270:allstarelitehq").split(",") if ":" in x)
-    snap(rooms, show=False)
+    rooms = rooms or rooms_from_file()
+    if not rooms:
+        print(f"No rooms to track. Add room ids to {ROOMS_FILE} (one per line).")
+        return
+    try:
+        status = snap(rooms, show=False)
+    except Exception as e:
+        status = {"ok": [], "failed": [(r, f"crashed: {e}") for r in rooms], "login_expired": False}
+        print(f"! snap crashed: {e}")
+    if status["login_expired"]:
+        alert("login", "TikTok login expired - nothing is being sent. On the Mac run: "
+                       "python analytics/live_tracker.py login, then scp tt-login.json to the server.")
+    elif not status["ok"]:
+        alert("read", "Could not read any stream: " + "; ".join(f"{r}: {why}" for r, why in status["failed"])[:300])
+    rooms = status["ok"]
     con = db()
     out = []
     for room in rooms:
@@ -241,10 +329,14 @@ def push(rooms, dry):
             ctx = ssl.create_default_context()
         with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
             print(f"  sent -> HTTP {r.status} {r.read()[:200].decode(errors='replace')}")
+        if not status["failed"] and not status["login_expired"]:
+            alert(None, "Reading TikTok and sending reps works again.")
     except urllib.error.HTTPError as e:
         print(f"  ! server answered HTTP {e.code}: {e.read()[:300].decode(errors='replace')}")
+        alert("send", f"Reps endpoint answered HTTP {e.code}.")
     except Exception as e:
         print(f"  ! sending failed: {e}")
+        alert("send", f"Could not reach the reps endpoint: {e}"[:300])
 
 
 def report(room):
@@ -266,7 +358,7 @@ def report(room):
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    if not args or args[0] not in ("login", "snap", "report", "hourly", "push"):
+    if not args or args[0] not in ("login", "snap", "report", "hourly", "push", "test-alert"):
         print(__doc__)
     elif args[0] == "login":
         login()
@@ -276,10 +368,10 @@ if __name__ == "__main__":
         else:
             snap(args[1:], show="--show" in sys.argv)
     elif args[0] == "push":
-        if len(args) < 2:
-            print("Give at least one ROOM_ID")
-        else:
-            push(args[1:], dry="--dry" in sys.argv)
+        push(args[1:], dry="--dry" in sys.argv)      # no ROOM_IDs = use analytics/data/rooms.txt
+    elif args[0] == "test-alert":
+        load_env()
+        alert("test", "Test alert from the LIVE tracker - alerts work.")
     elif args[0] == "hourly":
         if len(args) < 2:
             print("Give at least one ROOM_ID")
