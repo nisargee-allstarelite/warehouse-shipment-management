@@ -312,7 +312,7 @@ def rooms_from_file():
 
 
 def alert(kind, message):
-    """Phone alert via ntfy.sh (set NTFY_TOPIC in .env). Same kind of alert at most once every 3 hours;
+    """Email alert (ALERT_SMTP_* in .env) and/or phone alert via ntfy.sh (NTFY_TOPIC). Same kind of alert at most once every 3 hours;
     kind=None sends a 'back to normal' only if a problem was alerted before."""
     import os, time, urllib.request
     topic = os.getenv("NTFY_TOPIC", "").strip()
@@ -333,6 +333,7 @@ def alert(kind, message):
         title, msg = "LIVE tracker problem", message
     ALERT_STATE.write_text(json.dumps(st))
     print(f"[alert] {title}: {msg}")
+    send_email(title, msg)
     if not topic:
         return
     try:
@@ -341,6 +342,28 @@ def alert(kind, message):
         urllib.request.urlopen(req, timeout=15, context=ssl_ctx())
     except Exception as e:
         print(f"  ! alert not sent: {e}")
+
+
+def send_email(subject, body):
+    """Email alert through Gmail. .env: ALERT_SMTP_USER (Gmail address), ALERT_SMTP_PASS (Gmail app password),
+    ALERT_EMAIL_TO (comma list; defaults to ALERT_SMTP_USER)."""
+    import os, smtplib
+    from email.message import EmailMessage
+    user = os.getenv("ALERT_SMTP_USER", "").strip()
+    pw = os.getenv("ALERT_SMTP_PASS", "").replace(" ", "").strip()
+    to = [a.strip() for a in os.getenv("ALERT_EMAIL_TO", user).split(",") if a.strip()]
+    if not (user and pw and to):
+        return
+    m = EmailMessage()
+    m["Subject"], m["From"], m["To"] = subject, f"TikTok LIVE tracker <{user}>", ", ".join(to)
+    m.set_content(body + "\n\n(Sent by the LIVE reps tracker on the warehouse server.)")
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl_ctx(), timeout=20) as srv:
+            srv.login(user, pw)
+            srv.send_message(m)
+        print(f"  alert emailed to {', '.join(to)}")
+    except Exception as e:
+        print(f"  ! alert email not sent: {e}")
 
 
 def ssl_ctx():
