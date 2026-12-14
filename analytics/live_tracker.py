@@ -10,7 +10,9 @@ data the page loads (".../insights/workbench/live/detail/auction/list"). Nothing
   python analytics/live_tracker.py report ROOM_ID        # show every saved snapshot + change since the previous one
   python analytics/live_tracker.py push ROOM_ID [ROOM_ID...] [--dry]
                                                # save now and send running totals to REPS_URL (run every 5 min)
-                                               #   {"as_of": unix, "rooms": [{"room_id", "account", "rounds", "sold"}]}
+                                               #   {"as_of": unix, "rooms": [{"room_id", "account", "creator_id", "rounds", "sold",
+                                               #     "unsold", "gmv", "stock", "listings": [{listing_id, listing, position,
+                                               #     pinned, stock, sold, unsold, rounds, gmv}]}]}
                                                #   rounds = sold + unsold (every auction run), totals for the stream so far
                                                #   account names: TT_ACCOUNTS=creator_id:username,... in .env
   python analytics/live_tracker.py hourly ROOM_ID [ROOM_ID...] [--dry]
@@ -47,6 +49,10 @@ def db():
     con.execute("""CREATE TABLE IF NOT EXISTS snapshots (
         taken_at TEXT, room_id TEXT, creator_id TEXT, segment_id TEXT, segment_name TEXT,
         stock INTEGER, sold INTEGER, unsold INTEGER, gmv REAL)""")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(snapshots)")}
+    for c in ("is_pinned", "position"):
+        if c not in cols:
+            con.execute(f"ALTER TABLE snapshots ADD COLUMN {c} INTEGER")
     return con
 
 
@@ -119,8 +125,10 @@ def snap(rooms, show):
                 gmv = float(((s.get("direct_gmv_usd") or {}).get("amount")) or 0)
                 rows.append((taken_at, str(room), creator, str(s.get("segment_id")), s.get("segment_name"),
                              int(s.get("quantity_product") or 0), int(s.get("sold_product") or 0),
-                             int(s.get("failed_product") or 0), gmv))
-            con.executemany("INSERT INTO snapshots VALUES (?,?,?,?,?,?,?,?,?)", rows)
+                             int(s.get("failed_product") or 0), gmv,
+                             1 if s.get("is_pinned") else 0, int(s.get("product_number") or 0)))
+            con.executemany("""INSERT INTO snapshots (taken_at, room_id, creator_id, segment_id, segment_name,
+                               stock, sold, unsold, gmv, is_pinned, position) VALUES (?,?,?,?,?,?,?,?,?,?,?)""", rows)
             con.commit()
             print(f"\nRoom {room}  (account {creator})  saved {len(rows)} listings at {taken_at} UTC")
             print(f"  {'Listing':<34}{'Stock':>7}{'Sold':>7}{'Unsold':>8}{'GMV':>12}")
@@ -200,10 +208,19 @@ def push(rooms, dry):
         latest = con.execute("SELECT MAX(taken_at) FROM snapshots WHERE room_id=?", (str(room),)).fetchone()[0]
         if not latest:
             continue
-        creator, sold, unsold = con.execute("""SELECT MAX(creator_id), SUM(sold), SUM(unsold) FROM snapshots
-                                               WHERE room_id=? AND taken_at=?""", (str(room), latest)).fetchone()
-        out.append({"room_id": str(room), "account": names.get(str(creator), str(creator)),
-                    "rounds": int(sold or 0) + int(unsold or 0), "sold": int(sold or 0)})
+        rows = con.execute("""SELECT creator_id, segment_id, segment_name, stock, sold, unsold, gmv, is_pinned, position
+                              FROM snapshots WHERE room_id=? AND taken_at=? ORDER BY position""",
+                           (str(room), latest)).fetchall()
+        creator = rows[0][0] if rows else ""
+        listings = [{"listing_id": r[1], "listing": r[2], "position": r[8], "pinned": bool(r[7]),
+                     "stock": r[3], "sold": r[4], "unsold": r[5], "rounds": r[4] + r[5], "gmv": round(r[6], 2)}
+                    for r in rows]
+        sold = sum(l["sold"] for l in listings)
+        unsold = sum(l["unsold"] for l in listings)
+        out.append({"room_id": str(room), "account": names.get(str(creator), str(creator)), "creator_id": str(creator),
+                    "rounds": sold + unsold, "sold": sold, "unsold": unsold,
+                    "gmv": round(sum(l["gmv"] for l in listings), 2),
+                    "stock": sum(l["stock"] for l in listings), "listings": listings})
     if not out:
         print("! Nothing to send (no data read).")
         return
