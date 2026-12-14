@@ -1,0 +1,272 @@
+"""
+live_tracker.py - saves TikTok LIVE auction numbers (stock, sold, unsold, GMV) per listing.
+
+It opens the LIVE dashboard page in its own Chrome, logged in as you, and reads the same
+data the page loads (".../insights/workbench/live/detail/auction/list"). Nothing is changed on TikTok.
+
+  python analytics/live_tracker.py login                 # once: a Chrome window opens, log in, press Enter here
+  python analytics/live_tracker.py snap ROOM_ID          # save numbers for one stream (add more ROOM_IDs for more streams)
+  python analytics/live_tracker.py snap ROOM_ID --show   # same, but you can watch the browser
+  python analytics/live_tracker.py report ROOM_ID        # show every saved snapshot + change since the previous one
+  python analytics/live_tracker.py push ROOM_ID [ROOM_ID...] [--dry]
+                                               # save now and send running totals to REPS_URL (run every 5 min)
+                                               #   {"as_of": unix, "rooms": [{"room_id", "account", "rounds", "sold"}]}
+                                               #   rounds = sold + unsold (every auction run), totals for the stream so far
+                                               #   account names: TT_ACCOUNTS=creator_id:username,... in .env
+  python analytics/live_tracker.py hourly ROOM_ID [ROOM_ID...] [--dry]
+                                               # save now, work out the last hour's reps and send them to REPS_URL
+                                               # (--dry = print what would be sent, send nothing)
+
+Reps for the hour = (sold now - sold an hour ago) + (unsold now - unsold an hour ago), per listing.
+Settings in the project .env:  REPS_URL=https://<your-app>.vercel.app/api/reps   REPS_KEY=<shared secret>
+
+Run from the project folder:  python analytics/live_tracker.py ...
+Data + saved login go in analytics/data/ (git-ignored, never committed).
+"""
+import json
+import re
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright, TimeoutError as PwTimeout
+
+HERE = Path(__file__).resolve().parent
+DATA = HERE / "data"                   # analytics/data is git-ignored
+DATA.mkdir(exist_ok=True)
+PROFILE = DATA / "tt-profile"          # saved login (cookies) - keep private, never share this folder
+DB = DATA / "live_tracker.db"
+STATE = DATA / "tt-login.json"         # saved login cookies (also kept private / git-ignored)
+PAGE = "https://shop.tiktok.com/workbench/live/overview?room_id={room}&region=us"
+API_PART = "/insights/workbench/live/detail/auction/list"
+
+
+def db():
+    con = sqlite3.connect(DB)
+    con.execute("""CREATE TABLE IF NOT EXISTS snapshots (
+        taken_at TEXT, room_id TEXT, creator_id TEXT, segment_id TEXT, segment_name TEXT,
+        stock INTEGER, sold INTEGER, unsold INTEGER, gmv REAL)""")
+    return con
+
+
+def browser(p, show):
+    return p.chromium.launch_persistent_context(
+        str(PROFILE), headless=not show, viewport={"width": 1440, "height": 900},
+        args=["--disable-blink-features=AutomationControlled"])
+
+
+def login():
+    with sync_playwright() as p:
+        ctx = browser(p, show=True)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.goto("https://shop.tiktok.com/workbench/live/overview?region=us")
+        input("\nLog in to TikTok Shop in the Chrome window that opened.\n"
+              "When you can see the LIVE dashboard, come back here and press Enter... ")
+        # Session cookies are dropped when Chrome closes, so save them to a file as well.
+        ctx.storage_state(path=str(STATE))
+        ctx.close()
+    print("Login saved. You can now run: python analytics/live_tracker.py snap ROOM_ID")
+
+
+def snap(rooms, show):
+    con = db()
+    taken_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    with sync_playwright() as p:
+        ctx = browser(p, show)
+        if STATE.exists():
+            ctx.add_cookies(json.loads(STATE.read_text()).get("cookies", []))
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        for room in rooms:
+            def is_ours(r):
+                if API_PART not in r.url or r.request.method != "POST":
+                    return False
+                try:
+                    body = json.loads(r.request.post_data or "{}")
+                    return str(body["request"]["room_filter"]["room_id"]) == str(room)
+                except Exception:
+                    return False
+            try:
+                with page.expect_response(is_ours, timeout=90000) as info:
+                    page.goto(PAGE.format(room=room), wait_until="domcontentloaded")
+                    # The Products box opens on "Buy now"; the auction numbers load when "Auction" is clicked.
+                    for _ in range(20):
+                        tabs = page.get_by_text(re.compile(r"^\s*Auction\s*\d+\s*$"))
+                        if tabs.count():
+                            for i in range(tabs.count()):
+                                try:
+                                    tabs.nth(i).click(timeout=3000)
+                                except Exception:
+                                    pass
+                            break
+                        page.wait_for_timeout(2000)
+                resp = info.value
+            except PwTimeout:
+                if any(w in page.url for w in ("login", "account", "business.tiktokshop.com")):
+                    print("! Login has expired. Run: python analytics/live_tracker.py login")
+                    break
+                print(f"! Room {room}: the auction data did not load within 90s (page: {page.url[:80]})")
+                continue
+            data = resp.json()
+            if data.get("code") != 0:
+                print(f"! Room {room}: TikTok answered code {data.get('code')} {data.get('message')}")
+                continue
+            body = json.loads(resp.request.post_data or "{}")
+            creator = str(body.get("request", {}).get("room_filter", {}).get("creator_id", ""))
+            segs = (data.get("data") or {}).get("auction_segments") or []
+            rows = []
+            for s in segs:
+                gmv = float(((s.get("direct_gmv_usd") or {}).get("amount")) or 0)
+                rows.append((taken_at, str(room), creator, str(s.get("segment_id")), s.get("segment_name"),
+                             int(s.get("quantity_product") or 0), int(s.get("sold_product") or 0),
+                             int(s.get("failed_product") or 0), gmv))
+            con.executemany("INSERT INTO snapshots VALUES (?,?,?,?,?,?,?,?,?)", rows)
+            con.commit()
+            print(f"\nRoom {room}  (account {creator})  saved {len(rows)} listings at {taken_at} UTC")
+            print(f"  {'Listing':<34}{'Stock':>7}{'Sold':>7}{'Unsold':>8}{'GMV':>12}")
+            for r in rows:
+                print(f"  {str(r[4])[:33]:<34}{r[5]:>7}{r[6]:>7}{r[7]:>8}{r[8]:>12,.2f}")
+        ctx.close()
+
+
+def previous(con, room, segment_id, before, min_age_min=40):
+    """Latest snapshot of this listing taken at least ~40 min before `before` (so we compare to ~1 hour ago)."""
+    return con.execute("""SELECT taken_at, sold, unsold, gmv FROM snapshots
+                          WHERE room_id=? AND segment_id=? AND taken_at <= datetime(?, ?)
+                          ORDER BY taken_at DESC LIMIT 1""",
+                       (str(room), str(segment_id), before, f"-{min_age_min} minutes")).fetchone()
+
+
+def hourly(rooms, dry):
+    import os, urllib.request
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(HERE.parent / ".env")
+    except Exception:
+        pass
+    url, key = os.getenv("REPS_URL", ""), os.getenv("REPS_KEY", "")
+    snap(rooms, show=False)
+    con = db()
+    for room in rooms:
+        latest = con.execute("SELECT MAX(taken_at) FROM snapshots WHERE room_id=?", (str(room),)).fetchone()[0]
+        if not latest:
+            continue
+        rows = con.execute("""SELECT creator_id, segment_id, segment_name, stock, sold, unsold, gmv
+                              FROM snapshots WHERE room_id=? AND taken_at=?""", (str(room), latest)).fetchall()
+        listings, tot = [], {"sold": 0, "unsold": 0, "reps": 0, "gmv": 0.0}
+        since = None
+        for creator, sid, name, stock, sold, unsold, gmv in rows:
+            prev = previous(con, room, sid, latest)
+            if prev:
+                since = since or prev[0]
+                d_sold, d_unsold, d_gmv = sold - prev[1], unsold - prev[2], round(gmv - prev[3], 2)
+            else:   # first time we see this listing: count everything so far
+                d_sold, d_unsold, d_gmv = sold, unsold, round(gmv, 2)
+            reps = d_sold + d_unsold
+            listings.append({"segment_id": sid, "listing": name, "stock": stock, "sold_total": sold,
+                             "unsold_total": unsold, "gmv_total": gmv, "sold": d_sold, "unsold": d_unsold,
+                             "reps": reps, "gmv": d_gmv, "first_seen": prev is None})
+            tot["sold"] += d_sold; tot["unsold"] += d_unsold; tot["reps"] += reps; tot["gmv"] = round(tot["gmv"] + d_gmv, 2)
+        payload = {"room_id": str(room), "creator_id": rows[0][0] if rows else "",
+                   "period_start_utc": since, "period_end_utc": latest, "totals": tot, "listings": listings}
+        print(f"\nRoom {room}: {since or 'stream start'} -> {latest} UTC   "
+              f"reps {tot['reps']}  (sold {tot['sold']} + unsold {tot['unsold']})   GMV {tot['gmv']:,.2f}")
+        if dry or not url:
+            print(("  (dry run) " if dry else "  ! REPS_URL not set in .env - nothing sent. ") + "Would send:")
+            print(json.dumps(payload, indent=2)[:2000])
+            continue
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                print(f"  sent to {url} -> {r.status}")
+        except Exception as e:
+            print(f"  ! sending failed: {e}")
+
+
+def push(rooms, dry):
+    import os, time, urllib.request
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(HERE.parent / ".env")
+    except Exception:
+        pass
+    url, key = os.getenv("REPS_URL", ""), os.getenv("REPS_KEY", "")
+    names = dict(x.split(":", 1) for x in os.getenv("TT_ACCOUNTS", "7609724231627146270:allstarelitehq").split(",") if ":" in x)
+    snap(rooms, show=False)
+    con = db()
+    out = []
+    for room in rooms:
+        latest = con.execute("SELECT MAX(taken_at) FROM snapshots WHERE room_id=?", (str(room),)).fetchone()[0]
+        if not latest:
+            continue
+        creator, sold, unsold = con.execute("""SELECT MAX(creator_id), SUM(sold), SUM(unsold) FROM snapshots
+                                               WHERE room_id=? AND taken_at=?""", (str(room), latest)).fetchone()
+        out.append({"room_id": str(room), "account": names.get(str(creator), str(creator)),
+                    "rounds": int(sold or 0) + int(unsold or 0), "sold": int(sold or 0)})
+    if not out:
+        print("! Nothing to send (no data read).")
+        return
+    payload = {"as_of": int(time.time()), "rooms": out}
+    print("\nSending:" if (url and not dry) else "\nWould send:", json.dumps(payload))
+    if dry or not url or not key:
+        if not dry:
+            print("! REPS_URL / REPS_KEY missing in .env - nothing sent.")
+        return
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+    try:
+        import ssl
+        try:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+        except ImportError:
+            ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
+            print(f"  sent -> HTTP {r.status} {r.read()[:200].decode(errors='replace')}")
+    except urllib.error.HTTPError as e:
+        print(f"  ! server answered HTTP {e.code}: {e.read()[:300].decode(errors='replace')}")
+    except Exception as e:
+        print(f"  ! sending failed: {e}")
+
+
+def report(room):
+    con = db()
+    rows = con.execute("""SELECT taken_at, segment_id, segment_name, stock, sold, unsold, gmv
+                          FROM snapshots WHERE room_id=? ORDER BY segment_id, taken_at""", (str(room),)).fetchall()
+    if not rows:
+        print("Nothing saved for that room yet.")
+        return
+    prev = {}
+    print(f"{'Time (UTC)':<20}{'Listing':<34}{'Sold':>6}{'+':>5}{'Unsold':>8}{'+':>5}{'GMV':>11}{'+':>10}")
+    for t, sid, name, stock, sold, unsold, gmv in rows:
+        p = prev.get(sid)
+        d = (sold - p[0], unsold - p[1], gmv - p[2]) if p else ("", "", "")
+        fmt = lambda x: f"{x:,.2f}" if isinstance(x, float) else str(x)
+        print(f"{t:<20}{str(name)[:33]:<34}{sold:>6}{str(d[0]):>5}{unsold:>8}{str(d[1]):>5}{gmv:>11,.2f}{fmt(d[2]):>10}")
+        prev[sid] = (sold, unsold, gmv)
+
+
+if __name__ == "__main__":
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if not args or args[0] not in ("login", "snap", "report", "hourly", "push"):
+        print(__doc__)
+    elif args[0] == "login":
+        login()
+    elif args[0] == "snap":
+        if len(args) < 2:
+            print("Give at least one ROOM_ID, e.g. python analytics/live_tracker.py snap 7719180944850127646")
+        else:
+            snap(args[1:], show="--show" in sys.argv)
+    elif args[0] == "push":
+        if len(args) < 2:
+            print("Give at least one ROOM_ID")
+        else:
+            push(args[1:], dry="--dry" in sys.argv)
+    elif args[0] == "hourly":
+        if len(args) < 2:
+            print("Give at least one ROOM_ID")
+        else:
+            hourly(args[1:], dry="--dry" in sys.argv)
+    else:
+        report(args[1] if len(args) > 1 else "")
