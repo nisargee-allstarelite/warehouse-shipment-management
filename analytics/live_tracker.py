@@ -288,6 +288,7 @@ def hourly(rooms, dry):
 
 ROOMS_FILE = DATA / "rooms.txt"      # one line per stream: "ROOM_ID ACCOUNT" (# = comment); account defaults to allstarelitehq
 ALERT_STATE = DATA / "alert_state.json"
+ACTIVE_FILE = DATA / "active_rooms.json"   # streams that were live on the last run (to catch the final totals)
 
 
 def load_env():
@@ -357,9 +358,11 @@ def push(rooms, dry):
     url, key = os.getenv("REPS_URL", ""), os.getenv("REPS_KEY", "")
     names = dict(x.split(":", 1) for x in os.getenv("TT_ACCOUNTS", "7609724231627146270:allstarelitehq").split(",") if ":" in x)
     acct_arg = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--account=")), None)
+    final_rooms, ended, found, auto = set(), {}, {}, False
     if rooms:
         accounts = {str(r): (acct_arg or DEFAULT_ACCOUNT) for r in rooms}
     else:
+        auto = True
         # automatic: whatever is live now on each account in TT_LIVE_ACCOUNTS, plus any rooms listed by hand
         live_accts = [a.strip() for a in os.getenv("TT_LIVE_ACCOUNTS", DEFAULT_ACCOUNT).split(",") if a.strip()]
         try:
@@ -372,6 +375,18 @@ def push(rooms, dry):
         pairs = rooms_from_file()
         accounts = dict(found)
         accounts.update({str(r): a for r, a in pairs})
+        # streams that were live last time but not now have just ended: read them one last time
+        try:
+            active = json.loads(ACTIVE_FILE.read_text())
+        except Exception:
+            active = {}
+        ended = {}
+        if not problems:   # only trust "not live" when every account could be checked
+            for r, info in active.items():
+                if r not in found:
+                    ended[r] = info
+                    accounts.setdefault(r, info["account"])
+        final_rooms = set(ended)
         rooms = list(accounts)
     if not rooms:
         print("Nothing live right now - nothing to send.")
@@ -387,6 +402,17 @@ def push(rooms, dry):
                        f"<account>, then copy the login file to the server.")
     elif not status["ok"]:
         alert("read", "Could not read any stream: " + "; ".join(f"{r}: {why}" for r, why in status["failed"])[:300])
+    if auto and not dry:
+        new_active = {r: {"account": a} for r, a in found.items()}
+        for r, info in ended.items():          # final read failed: try again next run (max 6 tries)
+            if r not in status["ok"]:
+                tries = info.get("tries", 0) + 1
+                if tries < 6:
+                    new_active[r] = {"account": info["account"], "tries": tries}
+        try:
+            ACTIVE_FILE.write_text(json.dumps(new_active))
+        except Exception as e:
+            print(f"! could not save active streams: {e}")
     rooms = status["ok"]
     con = db()
     out = []
@@ -406,7 +432,10 @@ def push(rooms, dry):
         out.append({"room_id": str(room), "account": accounts.get(str(room)) or names.get(str(creator), str(creator)), "creator_id": str(creator),
                     "rounds": sold + unsold, "sold": sold, "unsold": unsold,
                     "gmv": round(sum(l["gmv"] for l in listings), 2),
-                    "stock": sum(l["stock"] for l in listings), "listings": listings})
+                    "stock": sum(l["stock"] for l in listings), "listings": listings,
+                    "live": str(room) not in final_rooms, "final": str(room) in final_rooms})
+        if str(room) in final_rooms:
+            print(f"[{accounts.get(str(room))}] stream {room} ended - sending its final totals")
     if not out:
         print("! Nothing to send (no data read).")
         return
