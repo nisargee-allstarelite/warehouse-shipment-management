@@ -4,11 +4,15 @@ live_tracker.py - saves TikTok LIVE auction numbers (stock, sold, unsold, GMV) p
 It opens the LIVE dashboard page in its own Chrome, logged in as you, and reads the same
 data the page loads (".../insights/workbench/live/detail/auction/list"). Nothing is changed on TikTok.
 
-  python analytics/live_tracker.py login                 # once: a Chrome window opens, log in, press Enter here
-  python analytics/live_tracker.py snap ROOM_ID          # save numbers for one stream (add more ROOM_IDs for more streams)
+  python analytics/live_tracker.py login [ACCOUNT]       # once per LIVE account: Chrome opens, log in, press Enter
+                                                         # (no ACCOUNT = allstarelitehq; others saved in data/logins/)
+  python analytics/live_tracker.py snap ROOM_ID [--account=NAME]   # save numbers for a stream
   python analytics/live_tracker.py snap ROOM_ID --show   # same, but you can watch the browser
   python analytics/live_tracker.py report ROOM_ID        # show every saved snapshot + change since the previous one
-  python analytics/live_tracker.py push [ROOM_ID...] [--dry]      # no ROOM_IDs = all ids in analytics/data/rooms.txt
+  python analytics/live_tracker.py push [ROOM_ID...] [--dry]      # no ROOM_IDs = find what is live now on each account
+                                                                  # in TT_LIVE_ACCOUNTS (.env, default allstarelitehq)
+                                                                  # + any "ROOM_ID ACCOUNT" lines in data/rooms.txt
+  python analytics/live_tracker.py live                           # just show what is live right now
   python analytics/live_tracker.py test-alert                     # send a test phone alert (NTFY_TOPIC in .env)
                                                # save now and send running totals to REPS_URL (run every 5 min)
                                                #   {"as_of": unix, "rooms": [{"room_id", "account", "creator_id", "rounds", "sold",
@@ -40,7 +44,19 @@ DATA = HERE / "data"                   # analytics/data is git-ignored
 DATA.mkdir(exist_ok=True)
 PROFILE = DATA / "tt-profile"          # saved login (cookies) - keep private, never share this folder
 DB = DATA / "live_tracker.db"
-STATE = DATA / "tt-login.json"         # saved login cookies (also kept private / git-ignored)
+STATE = DATA / "tt-login.json"         # saved login cookies of the first account (allstarelitehq)
+LOGINS = DATA / "logins"               # one saved login per LIVE account: logins/<account>.json
+DEFAULT_ACCOUNT = "allstarelitehq"
+
+
+def login_path(acct):
+    acct = acct or DEFAULT_ACCOUNT
+    return STATE if acct == DEFAULT_ACCOUNT else LOGINS / f"{acct}.json"
+
+
+def profile_path(acct):
+    acct = acct or DEFAULT_ACCOUNT
+    return PROFILE if acct == DEFAULT_ACCOUNT else DATA / f"tt-profile-{acct}"
 PAGE = "https://shop.tiktok.com/workbench/live/overview?room_id={room}&region=us"
 API_PART = "/insights/workbench/live/detail/auction/list"
 
@@ -57,98 +73,162 @@ def db():
     return con
 
 
-def browser(p, show):
+def browser(p, show, acct=None):
     return p.chromium.launch_persistent_context(
-        str(PROFILE), headless=not show, viewport={"width": 1440, "height": 900},
+        str(profile_path(acct)), headless=not show, viewport={"width": 1440, "height": 900},
         args=["--disable-blink-features=AutomationControlled"])
 
 
-def login():
+def login(acct=None):
+    acct = acct or DEFAULT_ACCOUNT
+    LOGINS.mkdir(exist_ok=True)
     with sync_playwright() as p:
-        ctx = browser(p, show=True)
+        ctx = browser(p, show=True, acct=acct)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto("https://shop.tiktok.com/workbench/live/overview?region=us")
-        input("\nLog in to TikTok Shop in the Chrome window that opened.\n"
-              "When you can see the LIVE dashboard, come back here and press Enter... ")
+        input(f"\nLog in for LIVE account '{acct}' in the Chrome window that opened.\n"
+              "When you can see that account's LIVE dashboard, come back here and press Enter... ")
         # Session cookies are dropped when Chrome closes, so save them to a file as well.
-        ctx.storage_state(path=str(STATE))
+        ctx.storage_state(path=str(login_path(acct)))
         ctx.close()
-    print("Login saved. You can now run: python analytics/live_tracker.py snap ROOM_ID")
+    print(f"Login for '{acct}' saved to {login_path(acct)}")
 
 
-def snap(rooms, show):
-    """Returns {"ok": [rooms read], "failed": [(room, reason)], "login_expired": bool}."""
-    status = {"ok": [], "failed": [], "login_expired": False}
-    con = db()
-    taken_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+SESSION_PAGE = "https://shop.tiktok.com/streamer/live/session"
+LIVE_INFO_PART = "/streamer_desktop/live_room_info/get"
+
+
+def discover(accts, show=False):
+    """For each LIVE account, open its LIVE sessions page and read the room that is live right now.
+    Returns ({room_id: account}, problems[(account, reason)])."""
+    found, problems = {}, []
     with sync_playwright() as p:
-        ctx = browser(p, show)
-        if STATE.exists():
-            ctx.add_cookies(json.loads(STATE.read_text()).get("cookies", []))
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        for room in rooms:
-            def is_ours(r):
-                if API_PART not in r.url or r.request.method != "POST":
-                    return False
-                try:
-                    body = json.loads(r.request.post_data or "{}")
-                    return str(body["request"]["room_filter"]["room_id"]) == str(room)
-                except Exception:
-                    return False
+        for acct in accts:
+            lp = login_path(acct)
+            if not lp.exists():
+                problems.append((acct, "no saved login"))
+                continue
+            ctx = browser(p, show, acct)
+            ctx.add_cookies(json.loads(lp.read_text()).get("cookies", []))
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
             try:
-                with page.expect_response(is_ours, timeout=90000) as info:
-                    page.goto(PAGE.format(room=room), wait_until="domcontentloaded")
-                    # The Products box opens on "Buy now"; the auction numbers load when "Auction" is clicked.
-                    for _ in range(20):
-                        tabs = page.get_by_text(re.compile(r"^\s*Auction\s*\d+\s*$"))
-                        if tabs.count():
-                            for i in range(tabs.count()):
-                                try:
-                                    tabs.nth(i).click(timeout=3000)
-                                except Exception:
-                                    pass
-                            break
-                        page.wait_for_timeout(2000)
-                resp = info.value
+                with page.expect_response(lambda r: LIVE_INFO_PART in r.url, timeout=60000) as info:
+                    page.goto(SESSION_PAGE, wait_until="domcontentloaded")
+                data = (info.value.json() or {}).get("data") or {}
+                live = data.get("live_room_info") or {}
+                room = str(live.get("room_id") or data.get("room_id") or "").strip()
+                if room and room != "0":
+                    found[room] = acct
+                    print(f"[{acct}] live now: room {room}  '{live.get('room_title', '')}'")
+                else:
+                    print(f"[{acct}] not live right now")
             except PwTimeout:
                 if any(w in page.url for w in ("login", "account", "business.tiktokshop.com")):
-                    print("! Login has expired. Run: python analytics/live_tracker.py login")
-                    status["login_expired"] = True
+                    problems.append((acct, "login expired"))
+                    print(f"! [{acct}] login expired. On the Mac run: python analytics/live_tracker.py login {acct}")
+                else:
+                    problems.append((acct, "live info did not load"))
+                    print(f"! [{acct}] could not read the current live (page: {page.url[:80]})")
+            ctx.close()
+    return found, problems
+
+
+def snap(rooms, show, accounts=None):
+    """Reads each room with the saved login of its LIVE account (accounts: {room_id: account}).
+    Returns {"ok": [rooms read], "failed": [(room, reason)], "login_expired": bool, "expired_accounts": [...]}."""
+    status = {"ok": [], "failed": [], "login_expired": False, "expired_accounts": []}
+    con = db()
+    taken_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    groups = {}
+    for room in rooms:
+        groups.setdefault((accounts or {}).get(str(room), DEFAULT_ACCOUNT), []).append(room)
+    with sync_playwright() as p:
+        for acct, acct_rooms in groups.items():
+            lp = login_path(acct)
+            if not lp.exists():
+                print(f"! No saved login for account '{acct}'. On the Mac run: python analytics/live_tracker.py login {acct}")
+                status["login_expired"] = True
+                status["expired_accounts"].append(acct)
+                continue
+            ctx = browser(p, show, acct)
+            ctx.add_cookies(json.loads(lp.read_text()).get("cookies", []))
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            acct_ok = []
+            for room in acct_rooms:
+                ok = read_room(page, con, taken_at, room, acct, status)
+                if ok == "expired":
                     break
-                print(f"! Room {room}: the auction data did not load within 90s (page: {page.url[:80]})")
-                status["failed"].append((room, "data did not load"))
-                continue
-            data = resp.json()
-            if data.get("code") != 0:
-                print(f"! Room {room}: TikTok answered code {data.get('code')} {data.get('message')}")
-                status["failed"].append((room, f"TikTok code {data.get('code')}"))
-                continue
-            body = json.loads(resp.request.post_data or "{}")
-            creator = str(body.get("request", {}).get("room_filter", {}).get("creator_id", ""))
-            segs = (data.get("data") or {}).get("auction_segments") or []
-            rows = []
-            for s in segs:
-                gmv = float(((s.get("direct_gmv_usd") or {}).get("amount")) or 0)
-                rows.append((taken_at, str(room), creator, str(s.get("segment_id")), s.get("segment_name"),
-                             int(s.get("quantity_product") or 0), int(s.get("sold_product") or 0),
-                             int(s.get("failed_product") or 0), gmv,
-                             1 if s.get("is_pinned") else 0, int(s.get("product_number") or 0)))
-            con.executemany("""INSERT INTO snapshots (taken_at, room_id, creator_id, segment_id, segment_name,
-                               stock, sold, unsold, gmv, is_pinned, position) VALUES (?,?,?,?,?,?,?,?,?,?,?)""", rows)
-            con.commit()
-            status["ok"].append(room)
-            print(f"\nRoom {room}  (account {creator})  saved {len(rows)} listings at {taken_at} UTC")
-            print(f"  {'Listing':<34}{'Stock':>7}{'Sold':>7}{'Unsold':>8}{'GMV':>12}")
-            for r in rows:
-                print(f"  {str(r[4])[:33]:<34}{r[5]:>7}{r[6]:>7}{r[7]:>8}{r[8]:>12,.2f}")
-        if status["ok"] and not status["login_expired"]:
-            # keep the saved login fresh: TikTok renews cookies while we use them
-            try:
-                ctx.storage_state(path=str(STATE))
-            except Exception:
-                pass
-        ctx.close()
+                if ok:
+                    acct_ok.append(room)
+            if acct_ok and acct not in status["expired_accounts"]:
+                # keep the saved login fresh: TikTok renews cookies while we use them
+                try:
+                    ctx.storage_state(path=str(lp))
+                except Exception:
+                    pass
+            ctx.close()
     return status
+
+
+def read_room(page, con, taken_at, room, acct, status):
+    def is_ours(r):
+        if API_PART not in r.url or r.request.method != "POST":
+            return False
+        try:
+            body = json.loads(r.request.post_data or "{}")
+            return str(body["request"]["room_filter"]["room_id"]) == str(room)
+        except Exception:
+            return False
+    try:
+        with page.expect_response(is_ours, timeout=90000) as info:
+            page.goto(PAGE.format(room=room), wait_until="domcontentloaded")
+            # The Products box opens on "Buy now"; the auction numbers load when "Auction" is clicked.
+            for _ in range(20):
+                tabs = page.get_by_text(re.compile(r"^\s*Auction\s*\d+\s*$"))
+                if tabs.count():
+                    for i in range(tabs.count()):
+                        try:
+                            tabs.nth(i).click(timeout=3000)
+                        except Exception:
+                            pass
+                    break
+                page.wait_for_timeout(2000)
+        resp = info.value
+    except PwTimeout:
+        if any(w in page.url for w in ("login", "account", "business.tiktokshop.com", "/streamer/")):
+            print(f"! Room {room}: the login for '{acct}' can't open it (expired, or the room belongs to another account). "
+                  f"Run on the Mac: python analytics/live_tracker.py login {acct}")
+            status["login_expired"] = True
+            status["expired_accounts"].append(acct)
+            status["failed"].append((room, f"login '{acct}' expired or wrong account"))
+            return "expired"
+        print(f"! Room {room}: the auction data did not load within 90s (page: {page.url[:80]})")
+        status["failed"].append((room, "data did not load"))
+        return False
+    data = resp.json()
+    if data.get("code") != 0:
+        print(f"! Room {room}: TikTok answered code {data.get('code')} {data.get('message')}")
+        status["failed"].append((room, f"TikTok code {data.get('code')}"))
+        return False
+    body = json.loads(resp.request.post_data or "{}")
+    creator = str(body.get("request", {}).get("room_filter", {}).get("creator_id", ""))
+    segs = (data.get("data") or {}).get("auction_segments") or []
+    rows = []
+    for s in segs:
+        gmv = float(((s.get("direct_gmv_usd") or {}).get("amount")) or 0)
+        rows.append((taken_at, str(room), creator, str(s.get("segment_id")), s.get("segment_name"),
+                     int(s.get("quantity_product") or 0), int(s.get("sold_product") or 0),
+                     int(s.get("failed_product") or 0), gmv,
+                     1 if s.get("is_pinned") else 0, int(s.get("product_number") or 0)))
+    con.executemany("""INSERT INTO snapshots (taken_at, room_id, creator_id, segment_id, segment_name,
+                       stock, sold, unsold, gmv, is_pinned, position) VALUES (?,?,?,?,?,?,?,?,?,?,?)""", rows)
+    con.commit()
+    status["ok"].append(room)
+    print(f"\nRoom {room}  (account {acct} / {creator})  saved {len(rows)} listings at {taken_at} UTC")
+    print(f"  {'Listing':<34}{'Stock':>7}{'Sold':>7}{'Unsold':>8}{'GMV':>12}")
+    for r in rows:
+        print(f"  {str(r[4])[:33]:<34}{r[5]:>7}{r[6]:>7}{r[7]:>8}{r[8]:>12,.2f}")
+    return True
 
 
 def previous(con, room, segment_id, before, min_age_min=40):
@@ -206,7 +286,7 @@ def hourly(rooms, dry):
             print(f"  ! sending failed: {e}")
 
 
-ROOMS_FILE = DATA / "rooms.txt"      # one room_id per line (# = comment); used when push gets no room ids
+ROOMS_FILE = DATA / "rooms.txt"      # one line per stream: "ROOM_ID ACCOUNT" (# = comment); account defaults to allstarelitehq
 ALERT_STATE = DATA / "alert_state.json"
 
 
@@ -225,8 +305,9 @@ def rooms_from_file():
     for line in ROOMS_FILE.read_text().splitlines():
         line = line.split("#", 1)[0].strip()
         if line:
-            out.append(line.split()[0])
-    return out
+            parts = line.split()
+            out.append((parts[0], parts[1] if len(parts) > 1 else DEFAULT_ACCOUNT))
+    return out    # [(room_id, account)]
 
 
 def alert(kind, message):
@@ -275,18 +356,35 @@ def push(rooms, dry):
     load_env()
     url, key = os.getenv("REPS_URL", ""), os.getenv("REPS_KEY", "")
     names = dict(x.split(":", 1) for x in os.getenv("TT_ACCOUNTS", "7609724231627146270:allstarelitehq").split(",") if ":" in x)
-    rooms = rooms or rooms_from_file()
+    acct_arg = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--account=")), None)
+    if rooms:
+        accounts = {str(r): (acct_arg or DEFAULT_ACCOUNT) for r in rooms}
+    else:
+        # automatic: whatever is live now on each account in TT_LIVE_ACCOUNTS, plus any rooms listed by hand
+        live_accts = [a.strip() for a in os.getenv("TT_LIVE_ACCOUNTS", DEFAULT_ACCOUNT).split(",") if a.strip()]
+        try:
+            found, problems = discover(live_accts)
+        except Exception as e:
+            found, problems = {}, [("all", f"discovery crashed: {e}")]
+        if problems:
+            kind = "login" if any("login" in why for _, why in problems) else "read"
+            alert(kind, "Could not check live streams for: " + ", ".join(f"{a} ({why})" for a, why in problems))
+        pairs = rooms_from_file()
+        accounts = dict(found)
+        accounts.update({str(r): a for r, a in pairs})
+        rooms = list(accounts)
     if not rooms:
-        print(f"No rooms to track. Add room ids to {ROOMS_FILE} (one per line).")
+        print("Nothing live right now - nothing to send.")
         return
     try:
-        status = snap(rooms, show=False)
+        status = snap(rooms, show=False, accounts=accounts)
     except Exception as e:
         status = {"ok": [], "failed": [(r, f"crashed: {e}") for r in rooms], "login_expired": False}
         print(f"! snap crashed: {e}")
     if status["login_expired"]:
-        alert("login", "TikTok login expired - nothing is being sent. On the Mac run: "
-                       "python analytics/live_tracker.py login, then scp tt-login.json to the server.")
+        who = ", ".join(sorted(set(status.get("expired_accounts", [])))) or "?"
+        alert("login", f"TikTok login not working for: {who}. On the Mac run: python analytics/live_tracker.py login "
+                       f"<account>, then copy the login file to the server.")
     elif not status["ok"]:
         alert("read", "Could not read any stream: " + "; ".join(f"{r}: {why}" for r, why in status["failed"])[:300])
     rooms = status["ok"]
@@ -305,7 +403,7 @@ def push(rooms, dry):
                     for r in rows]
         sold = sum(l["sold"] for l in listings)
         unsold = sum(l["unsold"] for l in listings)
-        out.append({"room_id": str(room), "account": names.get(str(creator), str(creator)), "creator_id": str(creator),
+        out.append({"room_id": str(room), "account": accounts.get(str(room)) or names.get(str(creator), str(creator)), "creator_id": str(creator),
                     "rounds": sold + unsold, "sold": sold, "unsold": unsold,
                     "gmv": round(sum(l["gmv"] for l in listings), 2),
                     "stock": sum(l["stock"] for l in listings), "listings": listings})
@@ -358,17 +456,23 @@ def report(room):
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    if not args or args[0] not in ("login", "snap", "report", "hourly", "push", "test-alert"):
+    if not args or args[0] not in ("login", "snap", "report", "hourly", "push", "test-alert", "live"):
         print(__doc__)
     elif args[0] == "login":
-        login()
+        login(args[1] if len(args) > 1 else None)
     elif args[0] == "snap":
         if len(args) < 2:
             print("Give at least one ROOM_ID, e.g. python analytics/live_tracker.py snap 7719180944850127646")
         else:
-            snap(args[1:], show="--show" in sys.argv)
+            acct = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--account=")), None)
+            snap(args[1:], show="--show" in sys.argv, accounts={str(r): acct for r in args[1:]} if acct else None)
     elif args[0] == "push":
         push(args[1:], dry="--dry" in sys.argv)      # no ROOM_IDs = use analytics/data/rooms.txt
+    elif args[0] == "live":
+        load_env()
+        import os
+        print(discover([a.strip() for a in os.getenv("TT_LIVE_ACCOUNTS", DEFAULT_ACCOUNT).split(",") if a.strip()],
+                       show="--show" in sys.argv))
     elif args[0] == "test-alert":
         load_env()
         alert("test", "Test alert from the LIVE tracker - alerts work.")
