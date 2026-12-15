@@ -354,6 +354,52 @@ def alert(kind, message):
         print(f"  ! alert not sent: {e}")
 
 
+ALERT_AFTER_RUNS = 3          # a problem must last 3 runs in a row (~15 min) before an email
+
+
+
+def report_problems(problems):
+    """problems: {key: plain message} found this run. Emails only problems seen 3 runs in a row,
+    emails each problem once, and sends one 'fixed' line when a problem that was emailed goes away."""
+    import time
+    try:
+        st = json.loads(ALERT_STATE.read_text()).get("problems", {})
+    except Exception:
+        st = {}
+    now, new_lines, fixed_lines = time.time(), [], []
+    for k, msg in problems.items():
+        p = st.get(k, {"count": 0, "sent_at": 0})
+        p["count"] += 1
+        p["msg"] = msg
+        if p["count"] >= ALERT_AFTER_RUNS and not p.get("sent_at"):     # one email per problem, no reminders
+            new_lines.append(msg)
+            p["sent_at"] = now
+        st[k] = p
+    for k in [k for k in st if k not in problems]:
+        if st[k].get("sent_at"):
+            fixed_lines.append(st[k]["msg"].split(":")[0] + ": working again.")
+        del st[k]
+    try:
+        ALERT_STATE.write_text(json.dumps({"problems": st}))
+    except Exception:
+        pass
+    if new_lines or fixed_lines:
+        parts = []
+        if new_lines:
+            parts.append("PROBLEM (for 15+ min):\n- " + "\n- ".join(new_lines))
+        if fixed_lines:
+            parts.append("FIXED:\n- " + "\n- ".join(fixed_lines))
+        subject = "LIVE tracker: problem" if new_lines else "LIVE tracker: fixed"
+        print(f"[alert] {subject}")
+        send_email(subject, "\n\n".join(parts))
+
+
+def login_help(acct):
+    cmd = "login" if acct == DEFAULT_ACCOUNT else f"login {acct}"
+    return (f"{acct}: TikTok login needed. On the Mac run: python analytics/live_tracker.py {cmd} "
+            f"- then copy the login file to the server.")
+
+
 def send_email(subject, body):
     """Email alert through Gmail. .env: ALERT_SMTP_USER (Gmail address), ALERT_SMTP_PASS (Gmail app password),
     ALERT_EMAIL_TO (comma list; defaults to ALERT_SMTP_USER)."""
@@ -386,7 +432,7 @@ def ssl_ctx():
 
 
 OUTBOX = DATA / "outbox.json"       # readings not yet confirmed by the reps endpoint (sent oldest first)
-FINAL_RETRY_HOURS = 24              # keep trying to read an ended stream's final totals for this long
+FINAL_RETRY_HOURS = 2               # keep trying to read an ended stream's final totals for this long
 
 
 def unix(taken_at):
@@ -482,9 +528,6 @@ def push(rooms, dry):
             found, problems = discover(live_accts)
         except Exception as e:
             found, problems = {}, [(a, f"discovery crashed: {e}") for a in live_accts]
-        if problems:
-            kind = "login" if any("login" in why for _, why in problems) else "read"
-            alert(kind, "Could not check live streams for: " + ", ".join(f"{a} ({why})" for a, why in problems))
         bad_accts = {a for a, _ in problems}
         accounts = dict(found)
         accounts.update({str(r): a for r, a in rooms_from_file()})
@@ -504,27 +547,39 @@ def push(rooms, dry):
         rooms = list(accounts)
     if not rooms:
         print("Nothing live right now.")
+        issues = {f"login:{a}" if "login" in why else f"read:{a}":
+                  (login_help(a) if "login" in why else f"{a}: can't check if it's live (TikTok page not loading).")
+                  for a, why in problems}
         if url and key and not dry and load_outbox():
-            send_outbox(url, key)
+            _, left, err = send_outbox(url, key)
+            if err:
+                issues["send"] = f"Sending to Abhishek's endpoint: not working. {left} reading(s) waiting, they'll go out once it works."
+        if not dry:
+            report_problems(issues)
         return
     try:
         status = snap(rooms, show=False, accounts=accounts)
     except Exception as e:
         status = {"ok": [], "failed": [(r, f"crashed: {e}") for r in rooms], "login_expired": False}
         print(f"! snap crashed: {e}")
-    if status["login_expired"]:
-        who = ", ".join(sorted(set(status.get("expired_accounts", [])))) or "?"
-        alert("login", f"TikTok login not working for: {who}. On the Mac run: python analytics/live_tracker.py login "
-                       f"<account>, then copy the login file to the server.")
-    elif status["failed"]:
-        alert("read", "Could not read: " + "; ".join(f"{accounts.get(str(r), '?')} room {r} ({why})"
-                                                     for r, why in status["failed"])[:300])
+    issues = {}
+    for a, why in problems:
+        if "login" in why:
+            issues[f"login:{a}"] = login_help(a)
+        else:
+            issues[f"read:{a}"] = f"{a}: can't check if it's live (TikTok page not loading)."
+    for a in status.get("expired_accounts", []):
+        issues[f"login:{a}"] = login_help(a)
+    for r, why in status["failed"]:
+        a = accounts.get(str(r), DEFAULT_ACCOUNT)
+        if f"login:{a}" not in issues:
+            issues[f"read:{a}"] = f"{a}: live stream numbers not loading. If this keeps happening, tell Claude."
     if auto and not dry:
         new_active = {r: {"account": a} for r, a in found.items()}
         for r, a in accounts.items():          # streams of accounts we couldn't check: keep watching them
             if r in active and r not in found and r not in ended:
                 new_active[r] = {"account": a}
-        for r, info in ended.items():          # final read failed: keep trying for 24 h
+        for r, info in ended.items():          # final read failed: keep trying for 2 h
             if r not in status["ok"] and time.time() - info["ended_at"] < FINAL_RETRY_HOURS * 3600:
                 new_active[r] = info
         try:
@@ -555,12 +610,11 @@ def push(rooms, dry):
         return
     if not url or not key:
         print("! REPS_URL / REPS_KEY missing in .env - nothing sent (readings kept in outbox).")
-        return
-    sent, left, err = send_outbox(url, key)
-    if err:
-        alert("send", err)
-    elif not status["failed"] and not status["login_expired"] and not problems:
-        alert(None, "Reading TikTok and sending reps works again.")
+    else:
+        sent, left, err = send_outbox(url, key)
+        if err:
+            issues["send"] = f"Sending to Abhishek's endpoint: not working. {left} reading(s) waiting, they'll go out once it works."
+    report_problems(issues)
 
 
 def resend(rooms):
@@ -630,7 +684,7 @@ if __name__ == "__main__":
                        show="--show" in sys.argv))
     elif args[0] == "test-alert":
         load_env()
-        alert("test", "Test alert from the LIVE tracker - alerts work.")
+        send_email("LIVE tracker: test", "Test email from the LIVE tracker - alerts work.")
     elif args[0] == "hourly":
         if len(args) < 2:
             print("Give at least one ROOM_ID")
