@@ -13,7 +13,11 @@ data the page loads (".../insights/workbench/live/detail/auction/list"). Nothing
                                                                   # in TT_LIVE_ACCOUNTS (.env, default allstarelitehq)
                                                                   # + any "ROOM_ID ACCOUNT" lines in data/rooms.txt
   python analytics/live_tracker.py live                           # just show what is live right now
-  python analytics/live_tracker.py test-alert                     # send a test phone alert (NTFY_TOPIC in .env)
+  python analytics/live_tracker.py test-alert                     # send a test alert email
+  python analytics/live_tracker.py resend ROOM_ID [--account=NAME] # send every saved reading of a stream again
+  Each reading sent: {"as_of": reading time, "sent_at", "rooms": [{room_id, account, seq, as_of, prev_as_of,
+    rounds, sold, unsold, gmv, stock, since_prev: {rounds, sold, unsold, gmv}, listings, live, final}]}
+  Totals are the truth; since_prev is only for checking. Unsent readings wait in data/outbox.json.
                                                # save now and send running totals to REPS_URL (run every 5 min)
                                                #   {"as_of": unix, "rooms": [{"room_id", "account", "creator_id", "rounds", "sold",
                                                #     "unsold", "gmv", "stock", "listings": [{listing_id, listing, position,
@@ -139,6 +143,7 @@ def snap(rooms, show, accounts=None):
     status = {"ok": [], "failed": [], "login_expired": False, "expired_accounts": []}
     con = db()
     taken_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    status["taken_at"] = taken_at
     groups = {}
     for room in rooms:
         groups.setdefault((accounts or {}).get(str(room), DEFAULT_ACCOUNT), []).append(room)
@@ -203,6 +208,11 @@ def read_room(page, con, taken_at, room, acct, status):
             status["failed"].append((room, f"login '{acct}' expired or wrong account"))
             return "expired"
         print(f"! Room {room}: the auction data did not load within 90s (page: {page.url[:80]})")
+        try:
+            page.screenshot(path=str(DATA / f"fail-{acct}.png"))
+            print(f"  screenshot saved: analytics/data/fail-{acct}.png")
+        except Exception:
+            pass
         status["failed"].append((room, "data did not load"))
         return False
     data = resp.json()
@@ -375,44 +385,127 @@ def ssl_ctx():
         return ssl.create_default_context()
 
 
+OUTBOX = DATA / "outbox.json"       # readings not yet confirmed by the reps endpoint (sent oldest first)
+FINAL_RETRY_HOURS = 24              # keep trying to read an ended stream's final totals for this long
+
+
+def unix(taken_at):
+    return int(datetime.strptime(taken_at, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+
+
+def room_record(con, room, taken_at, account, final):
+    """One stream's running totals at one reading, plus seq / prev_as_of / since_prev.
+    Built only from the saved snapshots, so a resend gives exactly the same record."""
+    rows = con.execute("""SELECT creator_id, segment_id, segment_name, stock, sold, unsold, gmv, is_pinned, position
+                          FROM snapshots WHERE room_id=? AND taken_at=? ORDER BY position""",
+                       (str(room), taken_at)).fetchall()
+    if not rows:
+        return None
+    listings = [{"listing_id": r[1], "listing": r[2], "position": r[8], "pinned": bool(r[7]),
+                 "stock": r[3], "sold": r[4], "unsold": r[5], "rounds": r[4] + r[5], "gmv": round(r[6], 2)}
+                for r in rows]
+    sold, unsold = sum(l["sold"] for l in listings), sum(l["unsold"] for l in listings)
+    gmv = round(sum(l["gmv"] for l in listings), 2)
+    seq = con.execute("SELECT COUNT(DISTINCT taken_at) FROM snapshots WHERE room_id=? AND taken_at<=?",
+                      (str(room), taken_at)).fetchone()[0]
+    prev_t = con.execute("SELECT MAX(taken_at) FROM snapshots WHERE room_id=? AND taken_at<?",
+                         (str(room), taken_at)).fetchone()[0]
+    if prev_t:
+        p = con.execute("SELECT COALESCE(SUM(sold),0), COALESCE(SUM(unsold),0), COALESCE(SUM(gmv),0) "
+                        "FROM snapshots WHERE room_id=? AND taken_at=?", (str(room), prev_t)).fetchone()
+        since = {"rounds": (sold + unsold) - (p[0] + p[1]), "sold": sold - p[0], "unsold": unsold - p[1],
+                 "gmv": round(gmv - p[2], 2)}
+    else:   # first reading of this stream: everything so far
+        since = {"rounds": sold + unsold, "sold": sold, "unsold": unsold, "gmv": gmv}
+    return {"room_id": str(room), "account": account, "creator_id": str(rows[0][0]),
+            "seq": seq, "as_of": unix(taken_at), "prev_as_of": unix(prev_t) if prev_t else None,
+            "rounds": sold + unsold, "sold": sold, "unsold": unsold, "gmv": gmv,
+            "stock": sum(l["stock"] for l in listings), "since_prev": since,
+            "listings": listings, "live": not final, "final": final}
+
+
+def load_outbox():
+    try:
+        return json.loads(OUTBOX.read_text())
+    except Exception:
+        return []
+
+
+def post(url, key, payload):
+    import urllib.request
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+    with urllib.request.urlopen(req, timeout=30, context=ssl_ctx()) as r:
+        return r.status, r.read()[:200].decode(errors="replace")
+
+
+def send_outbox(url, key):
+    """Send every waiting reading, oldest first. Stops at the first failure and keeps the rest for next run.
+    Returns (sent, left, error)."""
+    import time, urllib.error
+    box = load_outbox()
+    sent, err = 0, None
+    while box:
+        batch = dict(box[0], sent_at=int(time.time()))
+        try:
+            code, text = post(url, key, batch)
+            print(f"  sent reading of {datetime.fromtimestamp(batch['as_of'], timezone.utc):%H:%M} UTC -> HTTP {code} {text[:80]}")
+            box.pop(0)
+            sent += 1
+        except urllib.error.HTTPError as e:
+            err = f"Reps endpoint answered HTTP {e.code}."
+            print(f"  ! server answered HTTP {e.code}: {e.read()[:300].decode(errors='replace')}")
+            break
+        except Exception as e:
+            err = f"Could not reach the reps endpoint: {e}"[:300]
+            print(f"  ! sending failed: {e}")
+            break
+    box = box[-2000:]    # safety cap (~a week of readings)
+    OUTBOX.write_text(json.dumps(box))
+    if box:
+        print(f"  {len(box)} reading(s) waiting - will be sent next run")
+    return sent, len(box), err
+
+
 def push(rooms, dry):
-    import os, time, urllib.request
+    import os, time
     load_env()
     url, key = os.getenv("REPS_URL", ""), os.getenv("REPS_KEY", "")
-    names = dict(x.split(":", 1) for x in os.getenv("TT_ACCOUNTS", "7609724231627146270:allstarelitehq").split(",") if ":" in x)
     acct_arg = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--account=")), None)
-    final_rooms, ended, found, auto = set(), {}, {}, False
+    final_rooms, ended, found, auto, active, problems = set(), {}, {}, False, {}, []
     if rooms:
         accounts = {str(r): (acct_arg or DEFAULT_ACCOUNT) for r in rooms}
     else:
         auto = True
-        # automatic: whatever is live now on each account in TT_LIVE_ACCOUNTS, plus any rooms listed by hand
         live_accts = [a.strip() for a in os.getenv("TT_LIVE_ACCOUNTS", DEFAULT_ACCOUNT).split(",") if a.strip()]
         try:
             found, problems = discover(live_accts)
         except Exception as e:
-            found, problems = {}, [("all", f"discovery crashed: {e}")]
+            found, problems = {}, [(a, f"discovery crashed: {e}") for a in live_accts]
         if problems:
             kind = "login" if any("login" in why for _, why in problems) else "read"
             alert(kind, "Could not check live streams for: " + ", ".join(f"{a} ({why})" for a, why in problems))
-        pairs = rooms_from_file()
+        bad_accts = {a for a, _ in problems}
         accounts = dict(found)
-        accounts.update({str(r): a for r, a in pairs})
-        # streams that were live last time but not now have just ended: read them one last time
+        accounts.update({str(r): a for r, a in rooms_from_file()})
         try:
             active = json.loads(ACTIVE_FILE.read_text())
         except Exception:
             active = {}
-        ended = {}
-        if not problems:   # only trust "not live" when every account could be checked
-            for r, info in active.items():
-                if r not in found:
-                    ended[r] = info
-                    accounts.setdefault(r, info["account"])
+        now = time.time()
+        for r, info in active.items():
+            if r in found:
+                continue
+            accounts.setdefault(r, info["account"])
+            if info["account"] in bad_accts and not info.get("ended_at"):
+                continue          # couldn't check that account: still read the stream, but don't call it ended
+            ended[r] = dict(info, ended_at=info.get("ended_at") or now)
         final_rooms = set(ended)
         rooms = list(accounts)
     if not rooms:
-        print("Nothing live right now - nothing to send.")
+        print("Nothing live right now.")
+        if url and key and not dry and load_outbox():
+            send_outbox(url, key)
         return
     try:
         status = snap(rooms, show=False, accounts=accounts)
@@ -423,70 +516,75 @@ def push(rooms, dry):
         who = ", ".join(sorted(set(status.get("expired_accounts", [])))) or "?"
         alert("login", f"TikTok login not working for: {who}. On the Mac run: python analytics/live_tracker.py login "
                        f"<account>, then copy the login file to the server.")
-    elif not status["ok"]:
-        alert("read", "Could not read any stream: " + "; ".join(f"{r}: {why}" for r, why in status["failed"])[:300])
+    elif status["failed"]:
+        alert("read", "Could not read: " + "; ".join(f"{accounts.get(str(r), '?')} room {r} ({why})"
+                                                     for r, why in status["failed"])[:300])
     if auto and not dry:
         new_active = {r: {"account": a} for r, a in found.items()}
-        for r, info in ended.items():          # final read failed: try again next run (max 6 tries)
-            if r not in status["ok"]:
-                tries = info.get("tries", 0) + 1
-                if tries < 6:
-                    new_active[r] = {"account": info["account"], "tries": tries}
+        for r, a in accounts.items():          # streams of accounts we couldn't check: keep watching them
+            if r in active and r not in found and r not in ended:
+                new_active[r] = {"account": a}
+        for r, info in ended.items():          # final read failed: keep trying for 24 h
+            if r not in status["ok"] and time.time() - info["ended_at"] < FINAL_RETRY_HOURS * 3600:
+                new_active[r] = info
         try:
             ACTIVE_FILE.write_text(json.dumps(new_active))
         except Exception as e:
             print(f"! could not save active streams: {e}")
-    rooms = status["ok"]
     con = db()
     out = []
+    for room in status["ok"]:
+        rec = room_record(con, room, status["taken_at"], accounts.get(str(room)) or DEFAULT_ACCOUNT,
+                          str(room) in final_rooms)
+        if rec:
+            out.append(rec)
+            if rec["final"]:
+                print(f"[{rec['account']}] stream {room} ended - final totals")
+    if out:
+        batch = {"as_of": unix(status["taken_at"]), "rooms": out}
+        print("\nReading:", json.dumps(batch))
+        if dry:
+            print("(dry run - nothing sent)")
+            return
+        box = load_outbox()
+        box.append(batch)
+        OUTBOX.write_text(json.dumps(box))
+    else:
+        print("! Nothing new read this run.")
+    if dry:
+        return
+    if not url or not key:
+        print("! REPS_URL / REPS_KEY missing in .env - nothing sent (readings kept in outbox).")
+        return
+    sent, left, err = send_outbox(url, key)
+    if err:
+        alert("send", err)
+    elif not status["failed"] and not status["login_expired"] and not problems:
+        alert(None, "Reading TikTok and sending reps works again.")
+
+
+def resend(rooms):
+    """Send again every saved reading of these streams (oldest first), e.g. if the receiver lost data."""
+    import os
+    load_env()
+    url, key = os.getenv("REPS_URL", ""), os.getenv("REPS_KEY", "")
+    acct = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--account=")), None)
+    con = db()
+    box = load_outbox()
+    n = 0
     for room in rooms:
-        latest = con.execute("SELECT MAX(taken_at) FROM snapshots WHERE room_id=?", (str(room),)).fetchone()[0]
-        if not latest:
-            continue
-        rows = con.execute("""SELECT creator_id, segment_id, segment_name, stock, sold, unsold, gmv, is_pinned, position
-                              FROM snapshots WHERE room_id=? AND taken_at=? ORDER BY position""",
-                           (str(room), latest)).fetchall()
-        creator = rows[0][0] if rows else ""
-        listings = [{"listing_id": r[1], "listing": r[2], "position": r[8], "pinned": bool(r[7]),
-                     "stock": r[3], "sold": r[4], "unsold": r[5], "rounds": r[4] + r[5], "gmv": round(r[6], 2)}
-                    for r in rows]
-        sold = sum(l["sold"] for l in listings)
-        unsold = sum(l["unsold"] for l in listings)
-        out.append({"room_id": str(room), "account": accounts.get(str(room)) or names.get(str(creator), str(creator)), "creator_id": str(creator),
-                    "rounds": sold + unsold, "sold": sold, "unsold": unsold,
-                    "gmv": round(sum(l["gmv"] for l in listings), 2),
-                    "stock": sum(l["stock"] for l in listings), "listings": listings,
-                    "live": str(room) not in final_rooms, "final": str(room) in final_rooms})
-        if str(room) in final_rooms:
-            print(f"[{accounts.get(str(room))}] stream {room} ended - sending its final totals")
-    if not out:
-        print("! Nothing to send (no data read).")
-        return
-    payload = {"as_of": int(time.time()), "rooms": out}
-    print("\nSending:" if (url and not dry) else "\nWould send:", json.dumps(payload))
-    if dry or not url or not key:
-        if not dry:
-            print("! REPS_URL / REPS_KEY missing in .env - nothing sent.")
-        return
-    req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
-                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
-    try:
-        import ssl
-        try:
-            import certifi
-            ctx = ssl.create_default_context(cafile=certifi.where())
-        except ImportError:
-            ctx = ssl.create_default_context()
-        with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
-            print(f"  sent -> HTTP {r.status} {r.read()[:200].decode(errors='replace')}")
-        if not status["failed"] and not status["login_expired"]:
-            alert(None, "Reading TikTok and sending reps works again.")
-    except urllib.error.HTTPError as e:
-        print(f"  ! server answered HTTP {e.code}: {e.read()[:300].decode(errors='replace')}")
-        alert("send", f"Reps endpoint answered HTTP {e.code}.")
-    except Exception as e:
-        print(f"  ! sending failed: {e}")
-        alert("send", f"Could not reach the reps endpoint: {e}"[:300])
+        times = [t for (t,) in con.execute("SELECT DISTINCT taken_at FROM snapshots WHERE room_id=? ORDER BY taken_at",
+                                           (str(room),))]
+        for i, t in enumerate(times):
+            rec = room_record(con, room, t, acct or DEFAULT_ACCOUNT, False)
+            if rec:
+                box.append({"as_of": unix(t), "resend": True, "rooms": [rec]})
+                n += 1
+    box.sort(key=lambda b: b["as_of"])
+    OUTBOX.write_text(json.dumps(box))
+    print(f"Queued {n} reading(s) to send again.")
+    if url and key:
+        send_outbox(url, key)
 
 
 def report(room):
@@ -508,7 +606,7 @@ def report(room):
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    if not args or args[0] not in ("login", "snap", "report", "hourly", "push", "test-alert", "live"):
+    if not args or args[0] not in ("login", "snap", "report", "hourly", "push", "test-alert", "live", "resend"):
         print(__doc__)
     elif args[0] == "login":
         login(args[1] if len(args) > 1 else None)
@@ -520,6 +618,11 @@ if __name__ == "__main__":
             snap(args[1:], show="--show" in sys.argv, accounts={str(r): acct for r in args[1:]} if acct else None)
     elif args[0] == "push":
         push(args[1:], dry="--dry" in sys.argv)      # no ROOM_IDs = use analytics/data/rooms.txt
+    elif args[0] == "resend":
+        if len(args) < 2:
+            print("Give at least one ROOM_ID, e.g. python analytics/live_tracker.py resend 7719545761322584845 --account=watsonhead")
+        else:
+            resend(args[1:])
     elif args[0] == "live":
         load_env()
         import os
